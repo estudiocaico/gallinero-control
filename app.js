@@ -43,6 +43,12 @@ let activeFlockSubtab = "plantel";
 let previewSelection = null;
 let editingEntryId = null;
 let lowStockAlertShown = false;
+let supabaseClient = null;
+let isApplyingRemoteState = false;
+let lastSyncedState = structuredClone(state);
+let hasSyncedOnce = false;
+let isSyncingToSupabase = false;
+let pendingSupabaseSync = false;
 
 function uid() {
   return `entry-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -144,6 +150,250 @@ function saveState(message = "Guardado") {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   render();
   showToast(message);
+  syncStateToSupabase();
+}
+
+function supabaseSettings() {
+  return window.GALLINERO_SUPABASE || {};
+}
+
+function isSupabaseConfigured() {
+  const settings = supabaseSettings();
+  return Boolean(settings.url && settings.anonKey && settings.rowId && window.supabase);
+}
+
+function getSupabaseClient() {
+  if (!isSupabaseConfigured()) return null;
+  if (!supabaseClient) {
+    const settings = supabaseSettings();
+    supabaseClient = window.supabase.createClient(settings.url, settings.anonKey);
+  }
+  return supabaseClient;
+}
+
+function sameStatePart(a, b) {
+  return JSON.stringify(a || null) === JSON.stringify(b || null);
+}
+
+function syncEntryKey(entry) {
+  return isIncomeEntry(entry) ? `income:${entry.id}` : `main:${entry.date}:${flockOf(entry)}`;
+}
+
+function mergeNumberDelta(baseEntry, remoteEntry, localEntry, field) {
+  return number(baseEntry?.[field]) + (number(remoteEntry?.[field]) - number(baseEntry?.[field])) + (number(localEntry?.[field]) - number(baseEntry?.[field]));
+}
+
+function mergeMainEntry(baseEntry = {}, remoteEntry = {}, localEntry = {}) {
+  // Merge: local always overwrites remote for fields the local changed.
+  // If only remote changed a field (e.g., another device), keep remote value.
+  // Never sum numeric fields — always use replacement semantics.
+  const merged = { ...remoteEntry };
+  ["morningEggs", "afternoonEggs", "lostEggs", "cornKg", "feedKg", "waterLiters", "dailyCost"].forEach((field) => {
+    const remoteChanged = number(remoteEntry[field]) !== number(baseEntry[field]);
+    const localChanged = number(localEntry[field]) !== number(baseEntry[field]);
+    if (localChanged || remoteChanged) {
+      // Prefer local value when local changed; otherwise keep remote
+      merged[field] = localChanged ? number(localEntry[field]) : number(remoteEntry[field]);
+    }
+  });
+  merged.updatedSections = {
+    ...(remoteEntry.updatedSections || {}),
+    ...(localEntry.updatedSections || {}),
+  };
+  ["productionNotes", "consumptionNotes", "expenseNotes"].forEach((field) => {
+    const remoteNote = remoteEntry[field] || "";
+    const localNote = localEntry[field] || "";
+    const baseNote = baseEntry[field] || "";
+    if (localNote !== baseNote) {
+      merged[field] = localNote;
+    } else if (remoteNote !== baseNote) {
+      merged[field] = remoteNote;
+    }
+  });
+  return merged;
+}
+
+function mergeUniqueArray(remoteItems = [], localItems = []) {
+  const map = new Map();
+  [...remoteItems, ...localItems].forEach((item) => {
+    const key = item.id || JSON.stringify(item);
+    map.set(key, item);
+  });
+  return [...map.values()];
+}
+
+async function syncDailyDeltaToSupabase(delta) {
+  const client = getSupabaseClient();
+  if (!client) return false;
+  const { data, error } = await client.rpc("gallinero_add_daily_delta", {
+    p_row_id: supabaseSettings().rowId,
+    p_date: delta.date,
+    p_flock: delta.flock,
+    p_tab: delta.tab,
+    p_delta: delta.values,
+    p_notes: delta.notes,
+  });
+  if (error || !data) return false;
+  isApplyingRemoteState = true;
+  state = migrateState(data);
+  lastSyncedState = structuredClone(state);
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render();
+  isApplyingRemoteState = false;
+  hasSyncedOnce = true;
+  return true;
+}
+
+function mergeStateForSync(remoteRaw, localRaw, baseRaw) {
+  const remote = migrateState(remoteRaw || structuredClone(initialState));
+  const local = migrateState(localRaw || structuredClone(initialState));
+  const base = migrateState(baseRaw || structuredClone(initialState));
+  const merged = structuredClone(remote);
+  const remoteEntries = new Map(remote.daily.map((entry) => [syncEntryKey(entry), entry]));
+  const baseEntries = new Map(base.daily.map((entry) => [syncEntryKey(entry), entry]));
+  const localEntries = new Map(local.daily.map((entry) => [syncEntryKey(entry), entry]));
+
+  local.daily.forEach((localEntry) => {
+    const key = syncEntryKey(localEntry);
+    const baseEntry = baseEntries.get(key);
+    const remoteEntry = remoteEntries.get(key);
+    const localChanged = !sameStatePart(localEntry, baseEntry);
+    if (!localChanged) return;
+    if (!remoteEntry || isIncomeEntry(localEntry)) {
+      remoteEntries.set(key, localEntry);
+      return;
+    }
+    if (!baseEntry) {
+      remoteEntries.set(key, mergeMainEntry(emptyEntry(localEntry.date, flockOf(localEntry)), remoteEntry, localEntry));
+      return;
+    }
+    const remoteChanged = !sameStatePart(remoteEntry, baseEntry);
+    remoteEntries.set(key, remoteChanged ? mergeMainEntry(baseEntry, remoteEntry, localEntry) : localEntry);
+  });
+
+  remote.daily.forEach((remoteEntry) => {
+    const key = syncEntryKey(remoteEntry);
+    if (localEntries.has(key)) return;
+    const baseEntry = baseEntries.get(key);
+    const remoteChanged = !sameStatePart(remoteEntry, baseEntry);
+    if (remoteChanged) remoteEntries.set(key, remoteEntry);
+  });
+
+  merged.daily = [...remoteEntries.values()];
+  merged.stock = mergeUniqueArray(remote.stock, local.stock);
+  merged.health = mergeUniqueArray(remote.health, local.health);
+  merged.flockEvents = mergeUniqueArray(remote.flockEvents, local.flockEvents);
+  merged.flocks = { ...remote.flocks, ...local.flocks };
+  merged.hens = merged.flocks.Gallinas;
+  return migrateState(merged);
+}
+
+async function loadStateFromSupabase() {
+  const client = getSupabaseClient();
+  if (!client) return;
+  const { data, error } = await client
+    .from("gallinero_state")
+    .select("data, updated_at")
+    .eq("id", supabaseSettings().rowId)
+    .maybeSingle();
+  if (error) {
+    showToast("No se pudo sincronizar");
+    return;
+  }
+  if (!data?.data) {
+    await syncStateToSupabase({ silent: true });
+    return;
+  }
+  isApplyingRemoteState = true;
+  const localSnapshot = structuredClone(state);
+  state = mergeStateForSync(data.data, localSnapshot, lastSyncedState);
+  const shouldUploadMergedState = !sameStatePart(state, data.data);
+  lastSyncedState = structuredClone(state);
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  render();
+  isApplyingRemoteState = false;
+  hasSyncedOnce = true;
+  if (shouldUploadMergedState) await syncStateToSupabase({ silent: true });
+  showToast("Datos sincronizados");
+}
+
+async function syncStateToSupabase(options = {}) {
+  if (isApplyingRemoteState) return;
+  const client = getSupabaseClient();
+  if (!client) return;
+  if (isSyncingToSupabase) {
+    pendingSupabaseSync = true;
+    return;
+  }
+  isSyncingToSupabase = true;
+  let error = null;
+  const localSnapshot = structuredClone(state);
+  let desiredState = structuredClone(localSnapshot);
+  try {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const { data: remoteRow, error: readError } = await client
+        .from("gallinero_state")
+        .select("data, updated_at")
+        .eq("id", supabaseSettings().rowId)
+        .maybeSingle();
+      if (readError) {
+        error = readError;
+        break;
+      }
+
+      if (remoteRow?.data) {
+        desiredState = mergeStateForSync(remoteRow.data, localSnapshot, lastSyncedState);
+      } else {
+        desiredState = structuredClone(localSnapshot);
+      }
+
+      const nextUpdatedAt = new Date().toISOString();
+      if (!remoteRow) {
+        const { error: insertError } = await client.from("gallinero_state").insert({
+          id: supabaseSettings().rowId,
+          data: desiredState,
+          updated_at: nextUpdatedAt,
+        });
+        if (!insertError) {
+          error = null;
+          break;
+        }
+        error = insertError;
+        continue;
+      }
+
+      const { data: updatedRow, error: updateError } = await client
+        .from("gallinero_state")
+        .update({
+          data: desiredState,
+          updated_at: nextUpdatedAt,
+        })
+        .eq("id", supabaseSettings().rowId)
+        .eq("updated_at", remoteRow.updated_at)
+        .select("updated_at")
+        .maybeSingle();
+      if (!updateError && updatedRow) {
+        error = null;
+        break;
+      }
+      error = updateError || new Error("La nube cambio durante el guardado");
+    }
+
+    if (!error) {
+      state = migrateState(desiredState);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      render();
+      lastSyncedState = structuredClone(state);
+      hasSyncedOnce = true;
+    }
+  } finally {
+    isSyncingToSupabase = false;
+  }
+  if (error && !options.silent) showToast("Guardado local, sin sincronizar");
+  if (pendingSupabaseSync) {
+    pendingSupabaseSync = false;
+    syncStateToSupabase({ silent: options.silent });
+  }
 }
 
 function showToast(message) {
@@ -1422,6 +1672,7 @@ document.addEventListener("DOMContentLoaded", () => {
   render();
   const initialTab = location.hash.replace("#", "");
   if (initialTab && document.getElementById(initialTab)) setActiveTab(initialTab);
+  loadStateFromSupabase();
   window.setTimeout(showLowStockAlert, 250);
 
   document.querySelectorAll(".tab").forEach((tab) => {
@@ -1551,7 +1802,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   // ─────────────────────────────────────────────────────────────────────────
 
-  $("#dailyForm").addEventListener("submit", (event) => {
+  $("#dailyForm").addEventListener("submit", async (event) => {
     event.preventDefault();
 
     // ── Independent income entries ──────────────────────────────────────────
@@ -1587,6 +1838,7 @@ document.addEventListener("DOMContentLoaded", () => {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       render();
       showToast(isEditing ? "Ingreso actualizado" : "Ingreso guardado");
+      syncStateToSupabase();
       // Stay on income tab, clear fields to add more
       clearIncomeFormFields();
       setIncomeMode(kind); // keep same mode
@@ -1597,6 +1849,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // ────────────────────────────────────────────────────────────────────────
 
     const previous = currentFormEntry();
+    // Always replace values (never accumulate) — prevents double-counting on re-saves
     const entry = {
       ...emptyEntry($("#date").value, selectedDailyFlock),
       ...(previous || {}),
@@ -1633,7 +1886,12 @@ document.addEventListener("DOMContentLoaded", () => {
     upsertDaily(entry);
     selectedYear = Number(entry.date.slice(0, 4));
     selectedMonth = Number(entry.date.slice(5, 7)) - 1;
-    saveState("Guardado");
+    state.hens = state.flocks.Gallinas;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    render();
+    showToast("Guardado");
+    syncStateToSupabase();
+    editingEntryId = null;
     resetDailyFormForNextEntry();
     setActiveTab("home");
   });
@@ -1727,14 +1985,20 @@ document.addEventListener("DOMContentLoaded", () => {
     openStockPreview(Number(item.dataset.stockIndex));
   });
 
-  $("#addTodayBtn").addEventListener("click", () => {
-    resetDailyFormForNextEntry();
+  function openDailyFormForToday() {
+    const existing = getEntry(today(), selectedDailyFlock);
+    if (existing) {
+      // Pre-fill with existing entry so user edits in-place (not accumulates)
+      editingEntryId = existing.id;
+      fillDailyForm(existing);
+    } else {
+      editingEntryId = null;
+      fillDailyForm({ date: today(), flock: selectedDailyFlock });
+    }
     setActiveTab("daily");
-  });
-  $("#floatingAddBtn").addEventListener("click", () => {
-    resetDailyFormForNextEntry();
-    setActiveTab("daily");
-  });
+  }
+  $("#addTodayBtn").addEventListener("click", openDailyFormForToday);
+  $("#floatingAddBtn").addEventListener("click", openDailyFormForToday);
   // Reports button in topbar
   $("#openReportsBtn").addEventListener("click", () => setActiveTab("reports"));
 
@@ -1782,6 +2046,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } else {
       const entry = getEntry(date, flock);
       closeEntryPreview();
+      editingEntryId = entry?.id || null;
       fillDailyForm(entry);
       setActiveTab("daily");
       setEntryTab(editTab);
@@ -1834,4 +2099,8 @@ document.addEventListener("DOMContentLoaded", () => {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("service-worker.js").catch(() => {});
   }
+
+  window.addEventListener("focus", () => {
+    loadStateFromSupabase();
+  });
 });
